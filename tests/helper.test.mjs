@@ -129,3 +129,50 @@ test('published variants preserve identity and code while letting platforms own 
   assert.equal(main.split('// ==/UserScript==')[1],platform.split('// ==/UserScript==')[1]);
   assert.equal(endpointFor('https://4sapi.com/v1'),'https://4sapi.com/v1/chat/completions');
 });
+test('visible options under aria-hidden remain readable; CSS-hidden options do not',()=>{const dom=domFor(modernQuestion(1));const doc=dom.window.document;doc.querySelector('.stem_answer').setAttribute('aria-hidden','true');assert.equal(scanQuestions(doc)[0].options.length,4);doc.querySelector('.answerBg').style.display='none';assert.equal(scanQuestions(doc)[0].options.length,3);dom.window.close();});
+test('scans visible same-origin nested frames and skips hidden frames',()=>{const dom=domFor(modernQuestion(1)+'<iframe></iframe><iframe style="display:none"></iframe>');const doc=dom.window.document;const [frame,hiddenFrame]=doc.querySelectorAll('iframe');frame.contentDocument.body.innerHTML=modernQuestion(2)+'<iframe></iframe>';frame.contentDocument.querySelector('iframe').contentDocument.body.innerHTML=modernQuestion(3);hiddenFrame.contentDocument.body.innerHTML=modernQuestion(4);const questions=scanQuestions(doc);assert.deepEqual(questions.map(q=>q.index),[1,2,3]);assert.deepEqual(questions.map(q=>q.element.id),['question1','question2','question3']);dom.window.close();});
+test('invalid API key is rejected before sending',async()=>{const {gmRequest}=await import('../src/transport.mjs');assert.throws(()=>gmRequest('https://example.com/v1/chat/completions','bad key',{},null),/API Key/);});
+test('vision capture renders visible content and refuses unsupported shapes or unloaded images',async()=>{const {captureQuestionImage}=await import('../src/adapter.mjs'); const dom=domFor(modernQuestion(1)); try{const doc=dom.window.document,drawn=[]; dom.window.HTMLCanvasElement.prototype.getContext=function(){return {fillRect(){},drawImage(){},measureText(){return {width:10};},fillText(ch){drawn.push(ch);}};}; dom.window.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,AA=='; const title=doc.querySelector('.mark_name'); title.insertAdjacentHTML('beforeend','<span aria-hidden="true">VISIBLE</span><span style="display:none">HIDDEN</span>'); const q=scanQuestions(doc)[0]; assert.equal(await captureQuestionImage(q),'data:image/png;base64,AA=='); assert.ok(drawn.join('').includes('VISIBLE')); assert.ok(!drawn.join('').includes('HIDDEN')); title.style.backgroundImage='url("fixture.png")'; await assert.rejects(captureQuestionImage(q),/背景图/); title.style.backgroundImage='none'; title.insertAdjacentHTML('beforeend','<svg></svg>'); await assert.rejects(captureQuestionImage(q),/手动校对/); title.querySelector('svg').remove(); title.insertAdjacentHTML('beforeend','<img src="unloaded.png">'); await assert.rejects(captureQuestionImage(q),/图片尚未加载/);}finally{dom.window.close();}});
+test('vision request and response validate text and answer',async()=>{const {makeVisionRequest,parseVisionResponse}=await import('../src/core.mjs'); const dom=domFor(modernQuestion(1)); try{const q=scanQuestions(dom.window.document)[0],settings={model:'vision-test',maxTokens:1024},image='data:image/png;base64,AA=='; const req=makeVisionRequest(q,image,settings,true); assert.equal(req.model,'vision-test'); assert.equal(req.messages[0].content[1].image_url.url,image); const wrap=r=>({choices:[{message:{content:JSON.stringify(r)}}]}),r={title:' 题 ',options:q.options.map((_,i)=>'opt'+i),answer:['A'],confidence:0.9}; assert.equal(parseVisionResponse(wrap(r),q).answer,null); assert.equal(parseVisionResponse(wrap(r),q).title,'题'); assert.deepEqual(parseVisionResponse(wrap(r),q,true).answer.letters,['A']); assert.throws(()=>parseVisionResponse(wrap({...r,options:['only']}),q),/不完整/); assert.throws(()=>parseVisionResponse(wrap({...r,answer:['Z']}),q,true)); assert.throws(()=>makeVisionRequest(q,'https://example.com/image.png',settings),/无效/);}finally{dom.window.close();}});
+test('bundled multimodal uses separate API and fills without submitting',async()=> {
+  const source=await readFile(new URL('../chaoxing-answer-helper.user.js',import.meta.url),'utf8');
+  const dom=new JSDOM(modernQuestion(1),{url:'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork',pretendToBeVisual:true,runScripts:'outside-only'});
+  const win=dom.window,doc=win.document,clicks=installModernHandlers(doc),requests=[],writes=[]; let shadow;
+  try {
+  const attach=win.Element.prototype.attachShadow; win.Element.prototype.attachShadow=function(options){shadow=attach.call(this,options);return shadow;};
+  win.HTMLCanvasElement.prototype.getContext=function(){return {fillRect(){},drawImage(){},measureText(){return {width:10};},fillText(){}};};
+  win.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,AA==';
+  win.GM_getValue=()=>({...DEFAULTS,interval:0}); win.GM_setValue=(k,v)=>writes.push(v); win.GM_registerMenuCommand=()=>{};
+  const options=scanQuestions(doc)[0].options.map((_,i)=>'选项'+i);
+  const content=JSON.stringify({title:'识别题干',options,answer:['B'],confidence:0.9,explanation:'测试'});
+  win.GM_xmlhttpRequest=d=>{requests.push(d);setTimeout(()=>d.onload({status:200,responseText:JSON.stringify({choices:[{message:{content}}]})}),0);return {abort(){}};};
+  const original=scanQuestions(doc)[0].element; original.id='same-id';
+  win.eval(source);
+  const vf=shadow.querySelector('[data-vision]'); assert.ok(vf);
+  vf.querySelector('[name=visionURL]').value='https://vision.example/v1';
+  vf.querySelector('[name=visionModel]').value='vision-test'; vf.querySelector('[name=visionKey]').value='vision-secret-not-real';
+  shadow.querySelector('[name=autoFill]').checked=true; shadow.querySelector('[name=interval]').value='0';
+  const submit=doc.createElement('button'); submit.type='submit'; submit.textContent='提交'; doc.body.append(submit); let submits=0; submit.addEventListener('click',()=>submits++);
+  vf.querySelector('[data-vision-ocr]').click();
+  for(let i=0;i<200;i++){await new Promise(r=>setTimeout(r,10)); if(shadow.textContent.includes('视觉识别结果需手动校对')&&!shadow.querySelector('[data-vision-ocr]').disabled)break;}
+  assert.equal(requests.length,1); assert.equal(clicks.length,0); assert.ok(shadow.textContent.includes('视觉识别结果需手动校对'));
+  assert.ok(JSON.stringify(JSON.parse(requests[0].data)).includes('只逐字转录'));
+  const edits=['人工校对题干',...options.map(x=>x+'校对')]; win.prompt=()=>edits.shift(); shadow.querySelector('[data-edit]').click();
+  assert.ok(shadow.textContent.includes('人工校对题干')); assert.ok(shadow.textContent.includes('选项0校对'));
+  win.prompt=()=>null; shadow.querySelector('[data-edit]').click(); assert.ok(shadow.textContent.includes('人工校对题干'));
+  shadow.querySelector('[data-action=scan]').click(); assert.ok(shadow.textContent.includes('人工校对题干'));
+  shadow.querySelector('[data-vision-run]').click();
+  for(let i=0;i<200;i++){await new Promise(r=>setTimeout(r,10)); if(requests.length===2&&!shadow.querySelector('[data-vision-run]').disabled)break;}
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].url,'https://vision.example/v1/chat/completions');
+  assert.equal(requests[0].headers.Authorization,'Bearer vision-secret-not-real');
+  const body=JSON.parse(requests[0].data); assert.equal(body.model,'vision-test'); assert.ok(JSON.stringify(body).includes('data:image/png;base64,AA=='));
+  assert.ok(clicks.length>0);
+  assert.deepEqual(selectedLetters(scanQuestions(doc)[0]),['B']); assert.equal(submits,0);
+  assert.ok(!writes.some(x=>JSON.stringify(x).includes('vision-secret-not-real')));
+  const clone=original.cloneNode(true); original.after(clone); shadow.querySelector('[data-action=scan]').click();
+let cards=shadow.querySelectorAll('article.question'); assert.equal(cards.length,2);
+assert.equal(cards[0].querySelector('summary').textContent,'人工校对题干'); assert.notEqual(cards[1].querySelector('summary').textContent,'人工校对题干');
+original.remove(); shadow.querySelector('[data-action=scan]').click(); cards=shadow.querySelectorAll('article.question'); assert.equal(cards.length,1); assert.notEqual(cards[0].querySelector('summary').textContent,'人工校对题干');
+} finally {dom.window.close();}
+})

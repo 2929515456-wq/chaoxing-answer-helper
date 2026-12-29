@@ -3,7 +3,7 @@
 // @name:zh-CN   知习 · 学习通题目识别与回填
 // @name:en      Zhixi · Chaoxing AI Answer Helper
 // @namespace    studyflow.chaoxing-answer-helper
-// @version      1.0.1
+// @version      1.1.0-beta.1
 // @description  识别当前作业页题目，调用自有 OpenAI 兼容 API 后回填；核对选中状态，不自动交卷。需自备 API 服务，可能产生服务商费用。
 // @description:zh-CN 识别当前作业页题目，调用自有 OpenAI 兼容 API 后回填；核对选中状态，不自动交卷。需自备 API 服务，可能产生服务商费用。
 // @description:en Extract questions, call your own OpenAI-compatible API, and fill answers with state checks. No automatic submission. Provider fees may apply.

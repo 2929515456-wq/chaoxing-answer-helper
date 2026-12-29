@@ -3,8 +3,8 @@ import { cleanText, typeFromLabel, truthValue, questionKey } from './core.mjs';
 const CONTAINERS=['.questionLi','.TiMu.newTiMu','.TiMu.divQuestion','.divQuestion','div[id^="question"]'];
 const TITLE='.mark_name, .Zy_TItle, .question-title, .stem';
 const SELECTED_CLASSES=['check_answer','checked','selected','cur','active','check_bg'];
-function hidden(element) {
-  if(element.hidden || element.closest('[hidden], [aria-hidden="true"]'))return true;
+function hidden(element, ignoreAria = false) {
+  if(element.hidden || element.closest('[hidden]') || (!ignoreAria && element.closest('[aria-hidden="true"]')))return true;
   for(let node=element;node && node.nodeType===1;node=node.parentElement) {
     const style=node.ownerDocument.defaultView.getComputedStyle(node);
     if(style.display==='none'||style.visibility==='hidden')return true;
@@ -35,7 +35,7 @@ export function extractQuestion(element,index=0) {
   if(!rows.length)rows=[...element.querySelectorAll('ul.Zy_ulTop > li')];
   if(!rows.length)rows=[...element.querySelectorAll('label')].filter(el=>el.querySelector('input[type="radio"],input[type="checkbox"]'));
   if(!rows.length)rows=[...element.querySelectorAll('input[type="radio"],input[type="checkbox"]')].map(input=>input.closest('li,label')??input.parentElement);
-  rows=[...new Set(rows)].filter(el=>!hidden(el));
+  rows=[...new Set(rows)].filter(el=>!hidden(el,true));
   const options=rows.map((row,i)=>{
     const marker=row.querySelector('[class*="num_option"], .option-letter');
     const visible=cleanText(marker?.textContent).toUpperCase();
@@ -63,16 +63,7 @@ export function extractQuestion(element,index=0) {
   q.key=questionKey(q);
   return q;
 }
-export function scanQuestions(doc=document) {
-  let elements=[];
-  for(const selector of CONTAINERS) {
-    const matches=[...doc.querySelectorAll(selector)].filter(el=>!hidden(el)&&el.querySelector(TITLE));
-    if(matches.length){elements=matches;break;}
-  }
-  // Do not count nested wrappers as separate questions.
-  elements=elements.filter(el=>!elements.some(other=>other!==el&&el.contains(other)&&other.querySelector(TITLE)));
-  return elements.map(extractQuestion).filter(Boolean);
-}
+export function scanQuestions(doc=document) { const seen=new Set(); function collect(d) { if(!d||seen.has(d))return []; seen.add(d); let elements=[]; for(const selector of CONTAINERS) { const matches=[...d.querySelectorAll(selector)].filter(el=>!hidden(el)&&el.querySelector(TITLE)); if(matches.length){elements=matches;break;} } elements=elements.filter(el=>!elements.some(other=>other!==el&&el.contains(other)&&other.querySelector(TITLE))); const out=elements.map(extractQuestion).filter(Boolean); for(const frame of d.querySelectorAll('iframe')) { if(hidden(frame))continue; try { if(frame.contentDocument)out.push(...collect(frame.contentDocument)); } catch(e) {} } return out; } const questions=collect(doc); questions.forEach((q,i)=>q.index=i+1); return questions; }
 export function selectedLetters(q) {
   return q.options.filter(o=>{
     if(o.input?.checked)return true;
@@ -144,4 +135,21 @@ export async function fillAnswer(q,answer,{signal,overwrite=false,verifyDelay=10
 export function diagnostics(doc,questions) {
   const sample=questions.slice(0,2).map(q=>({type:q.type,optionCount:q.options.length,blankCount:q.blankCount,warnings:q.warnings,container:{tag:q.element.tagName,classes:q.element.className},options:q.options.map(o=>({letter:o.letter,tag:o.row.tagName,classes:o.row.className,markerClasses:o.marker?.className??'',inputType:o.input?.type??'',selected:selectedLetters(q).includes(o.letter)}))}));
   return {version:1,pathname:doc.location.pathname,questionCount:questions.length,optionCount:questions.reduce((n,q)=>n+q.options.length,0),iframeCount:doc.querySelectorAll('iframe').length,sample};
+}
+export async function captureQuestionImage(q) {
+  const d=q.element.ownerDocument, title=q.element.querySelector(TITLE);
+  if(!title) throw new Error('未找到题干');
+  const nodes=[title,...q.options.map(o=>o.row.querySelector('.after,.option-content,.option-text')||o.row)];
+  if(nodes.some(n=>n.matches('svg,math,canvas')||n.querySelector('svg,math,canvas'))) throw new Error('含图片或公式，请手动校对');
+  await d.fonts?.ready;
+  const c=d.createElement('canvas'); c.width=1200; c.height=4000;
+  const ctx=c.getContext('2d'); if(!ctx) throw new Error('无法创建画布');
+  ctx.fillStyle='white'; ctx.fillRect(0,0,c.width,c.height); ctx.fillStyle='black';
+  let x=24,y=38;
+  const line=()=>{x=24; y+=42; if(y>3950) throw new Error('题目过长');};
+  const put=(s,font)=>{ctx.font=font; for(const ch of s.replace(/\s+/g,' ')){const w=ctx.measureText(ch).width; if(x+w>1170)line(); ctx.fillText(ch,x,y); x+=w;}};
+  const walk=n=>{if(n.nodeType===1&&n.tagName==='IMG'){if(hidden(n,true))return; if(!n.complete||!n.naturalWidth)throw new Error('图片尚未加载'); if(x>24)line(); const iw=Math.min(1120,n.naturalWidth),ih=Math.ceil(n.naturalHeight*iw/n.naturalWidth); if(y+ih>3950)throw new Error('图片过大'); ctx.drawImage(n,24,y,iw,ih); y+=ih; line(); return;} if(n.nodeType===3){const p=n.parentElement; if(p){const st=d.defaultView.getComputedStyle(p); put(n.nodeValue,'28px '+st.fontFamily);} return;} if(n.nodeType!==1||n.matches('script,style,input,button,.colorShallow,.newZy_Title,.cha-status,[class*="num_option"],.option-letter')||hidden(n,true))return; const bg=d.defaultView.getComputedStyle(n).backgroundImage;if(bg&&bg!=='none')throw new Error('题目含背景图，无法完整捕获，请手动校对');for(const child of n.childNodes)walk(child);};
+  nodes.forEach((n,i)=>{if(i)line(); put(i?'选项 '+q.options[i-1].letter+'：':'题干：','28px sans-serif'); walk(n); line();});
+  const out=d.createElement('canvas'); out.width=c.width; out.height=Math.min(c.height,y+8); const outCtx=out.getContext('2d'); if(!outCtx)throw new Error('无法创建画布'); outCtx.drawImage(c,0,0);
+  return out.toDataURL('image/png');
 }

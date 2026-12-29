@@ -1,6 +1,7 @@
 import { apiError } from './core.mjs';
 
 export function gmRequest({endpoint,apiKey,request,signal,timeout=90000}) {
+  if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey)) throw new Error('API Key 含空白或非 ASCII 字符，请重新粘贴；请求未发送。');
   return new Promise((resolve,reject)=>{
     let xhr,settled=false;
     const finish=(fn,value)=>{if(settled)return;settled=true;signal?.removeEventListener('abort',abort);fn(value);};

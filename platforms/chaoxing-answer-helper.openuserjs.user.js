@@ -3,7 +3,7 @@
 // @name:zh-CN   知习 · 学习通题目识别与回填
 // @name:en      Zhixi · Chaoxing AI Answer Helper
 // @namespace    studyflow.chaoxing-answer-helper
-// @version      1.0.1
+// @version      1.1.0-beta.1
 // @description  识别当前作业页题目，调用自有 OpenAI 兼容 API 后回填；核对选中状态，不自动交卷。需自备 API 服务，可能产生服务商费用。
 // @description:zh-CN 识别当前作业页题目，调用自有 OpenAI 兼容 API 后回填；核对选中状态，不自动交卷。需自备 API 服务，可能产生服务商费用。
 // @description:en Extract questions, call your own OpenAI-compatible API, and fill answers with state checks. No automatic submission. Provider fees may apply.
@@ -223,6 +223,54 @@
   function formatAnswer(answer) {
     return answer.kind === 'choice' ? answer.letters.join('、') : answer.texts.join(' | ');
   }
+  function makeVisionRequest(q, image, settings, solve = false) {
+    if (typeof image !== 'string' || !image.startsWith('data:image/png;base64,'))
+      throw new Error('题目图像无效');
+    const prompt = solve
+      ? '识别图片中的题干和选项并回答。题型：' +
+        q.type +
+        '。只返回 JSON：{"title":"题干","options":["选项文本"],"answer":["A"],"explanation":"简述","confidence":0.8}。选项按图中顺序且不含字母；选择或判断题 answer 是选项字母数组，填空题是各空字符串数组，简答题是字符串。不确定时 answer 为 null。'
+      : '只逐字转录图片中的题干和选项，不要解题或补字。只返回 JSON：{"title":"题干","options":["选项文本"]}，选项按图中顺序、不含选项字母。';
+    return {
+      model: settings.model,
+      stream: false,
+      max_tokens: settings.maxTokens,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: image } },
+          ],
+        },
+      ],
+    };
+  }
+  function parseVisionResponse(data, q, solve = false) {
+    const text = completionText(data),
+      a = text.indexOf('{'),
+      b = text.lastIndexOf('}');
+    if (a < 0 || b < a) throw new Error('视觉模型未返回 JSON');
+    let r;
+    try {
+      r = JSON.parse(text.slice(a, b + 1));
+    } catch {
+      throw new Error('视觉模型返回的 JSON 无效');
+    }
+    if (
+      !r ||
+      typeof r.title !== 'string' ||
+      !r.title.trim() ||
+      !Array.isArray(r.options) ||
+      r.options.length !== q.options.length ||
+      r.options.some((v) => typeof v !== 'string' || !v.trim())
+    )
+      throw new Error('识别结果不完整');
+    const title = r.title.trim(),
+      options = r.options.map((v) => v.trim()),
+      corrected = { ...q, title, options: q.options.map((o, i) => ({ ...o, text: options[i] })) };
+    return { title, options, answer: solve ? parseAnswer(JSON.stringify(r), corrected) : null };
+  }
 
   const CONTAINERS = [
     '.questionLi',
@@ -233,8 +281,13 @@
   ];
   const TITLE = '.mark_name, .Zy_TItle, .question-title, .stem';
   const SELECTED_CLASSES = ['check_answer', 'checked', 'selected', 'cur', 'active', 'check_bg'];
-  function hidden(element) {
-    if (element.hidden || element.closest('[hidden], [aria-hidden="true"]')) return true;
+  function hidden(element, ignoreAria = false) {
+    if (
+      element.hidden ||
+      element.closest('[hidden]') ||
+      (!ignoreAria && element.closest('[aria-hidden="true"]'))
+    )
+      return true;
     for (let node = element; node && node.nodeType === 1; node = node.parentElement) {
       const style = node.ownerDocument.defaultView.getComputedStyle(node);
       if (style.display === 'none' || style.visibility === 'hidden') return true;
@@ -287,7 +340,7 @@
       rows = [...element.querySelectorAll('input[type="radio"],input[type="checkbox"]')].map(
         (input) => input.closest('li,label') ?? input.parentElement,
       );
-    rows = [...new Set(rows)].filter((el) => !hidden(el));
+    rows = [...new Set(rows)].filter((el) => !hidden(el, true));
     const options = rows.map((row, i) => {
       const marker = row.querySelector('[class*="num_option"], .option-letter');
       const visible = cleanText(marker?.textContent).toUpperCase();
@@ -362,22 +415,38 @@
     return q;
   }
   function scanQuestions(doc = document) {
-    let elements = [];
-    for (const selector of CONTAINERS) {
-      const matches = [...doc.querySelectorAll(selector)].filter(
-        (el) => !hidden(el) && el.querySelector(TITLE),
-      );
-      if (matches.length) {
-        elements = matches;
-        break;
+    const seen = new Set();
+    function collect(d) {
+      if (!d || seen.has(d)) return [];
+      seen.add(d);
+      let elements = [];
+      for (const selector of CONTAINERS) {
+        const matches = [...d.querySelectorAll(selector)].filter(
+          (el) => !hidden(el) && el.querySelector(TITLE),
+        );
+        if (matches.length) {
+          elements = matches;
+          break;
+        }
       }
+      elements = elements.filter(
+        (el) =>
+          !elements.some(
+            (other) => other !== el && el.contains(other) && other.querySelector(TITLE),
+          ),
+      );
+      const out = elements.map(extractQuestion).filter(Boolean);
+      for (const frame of d.querySelectorAll('iframe')) {
+        if (hidden(frame)) continue;
+        try {
+          if (frame.contentDocument) out.push(...collect(frame.contentDocument));
+        } catch (e) {}
+      }
+      return out;
     }
-    // Do not count nested wrappers as separate questions.
-    elements = elements.filter(
-      (el) =>
-        !elements.some((other) => other !== el && el.contains(other) && other.querySelector(TITLE)),
-    );
-    return elements.map(extractQuestion).filter(Boolean);
+    const questions = collect(doc);
+    questions.forEach((q, i) => (q.index = i + 1));
+    return questions;
   }
   function selectedLetters(q) {
     return q.options
@@ -518,8 +587,92 @@
       sample,
     };
   }
+  async function captureQuestionImage(q) {
+    const d = q.element.ownerDocument,
+      title = q.element.querySelector(TITLE);
+    if (!title) throw new Error('未找到题干');
+    const nodes = [
+      title,
+      ...q.options.map((o) => o.row.querySelector('.after,.option-content,.option-text') || o.row),
+    ];
+    if (nodes.some((n) => n.matches('svg,math,canvas') || n.querySelector('svg,math,canvas')))
+      throw new Error('含图片或公式，请手动校对');
+    await d.fonts?.ready;
+    const c = d.createElement('canvas');
+    c.width = 1200;
+    c.height = 4000;
+    const ctx = c.getContext('2d');
+    if (!ctx) throw new Error('无法创建画布');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = 'black';
+    let x = 24,
+      y = 38;
+    const line = () => {
+      x = 24;
+      y += 42;
+      if (y > 3950) throw new Error('题目过长');
+    };
+    const put = (s, font) => {
+      ctx.font = font;
+      for (const ch of s.replace(/\s+/g, ' ')) {
+        const w = ctx.measureText(ch).width;
+        if (x + w > 1170) line();
+        ctx.fillText(ch, x, y);
+        x += w;
+      }
+    };
+    const walk = (n) => {
+      if (n.nodeType === 1 && n.tagName === 'IMG') {
+        if (hidden(n, true)) return;
+        if (!n.complete || !n.naturalWidth) throw new Error('图片尚未加载');
+        if (x > 24) line();
+        const iw = Math.min(1120, n.naturalWidth),
+          ih = Math.ceil((n.naturalHeight * iw) / n.naturalWidth);
+        if (y + ih > 3950) throw new Error('图片过大');
+        ctx.drawImage(n, 24, y, iw, ih);
+        y += ih;
+        line();
+        return;
+      }
+      if (n.nodeType === 3) {
+        const p = n.parentElement;
+        if (p) {
+          const st = d.defaultView.getComputedStyle(p);
+          put(n.nodeValue, '28px ' + st.fontFamily);
+        }
+        return;
+      }
+      if (
+        n.nodeType !== 1 ||
+        n.matches(
+          'script,style,input,button,.colorShallow,.newZy_Title,.cha-status,[class*="num_option"],.option-letter',
+        ) ||
+        hidden(n, true)
+      )
+        return;
+      const bg = d.defaultView.getComputedStyle(n).backgroundImage;
+      if (bg && bg !== 'none') throw new Error('题目含背景图，无法完整捕获，请手动校对');
+      for (const child of n.childNodes) walk(child);
+    };
+    nodes.forEach((n, i) => {
+      if (i) line();
+      put(i ? '选项 ' + q.options[i - 1].letter + '：' : '题干：', '28px sans-serif');
+      walk(n);
+      line();
+    });
+    const out = d.createElement('canvas');
+    out.width = c.width;
+    out.height = Math.min(c.height, y + 8);
+    const outCtx = out.getContext('2d');
+    if (!outCtx) throw new Error('无法创建画布');
+    outCtx.drawImage(c, 0, 0);
+    return out.toDataURL('image/png');
+  }
 
   function gmRequest({ endpoint, apiKey, request, signal, timeout = 90000 }) {
+    if (typeof apiKey !== 'string' || /[^\x21-\x7e]/.test(apiKey))
+      throw new Error('API Key 含空白或非 ASCII 字符，请重新粘贴；请求未发送。');
     return new Promise((resolve, reject) => {
       let xhr,
         settled = false;
@@ -630,6 +783,14 @@
     try {
       saved = storage.get() ?? {};
     } catch {}
+    let visionSaved = saved.vision && typeof saved.vision === 'object' ? saved.vision : {};
+    let visionCfg = {
+      baseURL: String(visionSaved.baseURL ?? ''),
+      model: String(visionSaved.model ?? ''),
+      rememberKey: visionSaved.rememberKey === true,
+    };
+    let visionKey =
+      visionCfg.rememberKey && typeof visionSaved.apiKey === 'string' ? visionSaved.apiKey : '';
     let cfg = { ...DEFAULTS, ...saved };
     let key = cfg.rememberKey && typeof cfg.apiKey === 'string' ? cfg.apiKey : '';
     cfg = {
@@ -653,7 +814,45 @@
       disposed = false;
     const $ = (selector) => shadow.querySelector(selector),
       $$ = (selector) => [...shadow.querySelectorAll(selector)];
-    const itemId = (q) => (q.element.id || String(q.index)) + '|' + q.key;
+    const elementIds = new WeakMap();
+    let nextElementId = 0;
+    const itemId = (q) => {
+      if (!elementIds.has(q.element)) elementIds.set(q.element, ++nextElementId);
+      return elementIds.get(q.element) + '|' + q.key;
+    };
+    const corrections = new Map();
+    function applyCorrection(q, c) {
+      q.title = c.title;
+      q.options.forEach((o, i) => (o.text = c.options[i]));
+      if (c.vision) {
+        if (!q.warnings.includes('视觉识别结果需手动校对'))
+          q.warnings.push('视觉识别结果需手动校对');
+      } else
+        q.warnings = q.warnings.filter(
+          (w) =>
+            !w.includes('自定义字体') &&
+            !w.includes('视觉识别结果') &&
+            !w.includes('包含未识别图片'),
+        );
+    }
+    function editQuestion(id) {
+      if (running) return;
+      const q = questions.find((x) => itemId(x) === id);
+      if (!q) return;
+      const title = doc.defaultView.prompt('校对题干（取消放弃）', q.title);
+      if (title === null || !title.trim()) return;
+      const options = [];
+      for (const o of q.options) {
+        const value = doc.defaultView.prompt('校对选项 ' + o.letter + '（取消放弃）', o.text);
+        if (value === null || !value.trim()) return;
+        options.push(value.trim());
+      }
+      const c = { title: title.trim(), options, vision: false };
+      corrections.set(id, c);
+      applyCorrection(q, c);
+      results.delete(id);
+      render();
+    }
     function validNum(n, min, max, fallback) {
       return Number.isFinite(Number(n)) && Number(n) >= min && Number(n) <= max
         ? Number(n)
@@ -697,7 +896,11 @@
         return false;
       }
       try {
-        storage.set({ ...cfg, ...(cfg.rememberKey ? { apiKey: key } : {}) });
+        storage.set({
+          ...cfg,
+          vision: { ...visionCfg, ...(visionCfg.rememberKey ? { apiKey: visionKey } : {}) },
+          ...(cfg.rememberKey ? { apiKey: key } : {}),
+        });
       } catch {
         log('配置写入失败，本次仍可使用。');
       }
@@ -721,6 +924,42 @@
     }</div><details class="diagnostic"><summary>运行日志与结构诊断</summary><pre data-log></pre><div class="buttons"><button data-action="diagnostic">导出结构诊断</button><button data-action="export">导出本次答案</button></div><p class="tiny">结构诊断只含路径、元素类型和数量，不含题目正文、Cookie 或密钥。</p></details><p class="foot">模型答案需核对；选中状态核验不代表答案正确或服务器已保存。</p></div></section><button class="launcher" data-action="toggle">${open ? '收起知习' : '知习 · 题目助手'}${running ? ' · 处理中' : ''}</button>`;
       $('[name=apiKey]').value = key;
       $('[data-log]').textContent = logs.join('\n');
+      const visionBox = doc.createElement('details');
+      visionBox.className = 'config';
+      visionBox.innerHTML = '<summary>多模态 API 配置与运行</summary><form data-vision></form>';
+      const vf = visionBox.querySelector('form');
+      vf.insertAdjacentHTML(
+        'beforeend',
+        '<label>Base URL<input name="visionURL" type="url" required placeholder="https://.../v1"></label><label>模型名称<input name="visionModel" required></label>',
+      );
+      vf.insertAdjacentHTML(
+        'beforeend',
+        '<label>API Key<input name="visionKey" type="password" autocomplete="off" spellcheck="false"></label><label class="check"><input name="visionRemember" type="checkbox">在脚本管理器存储此密钥（选填）</label>',
+      );
+      vf.insertAdjacentHTML(
+        'beforeend',
+        '<div class="buttons"><button type="submit">保存多模态配置</button><button type="button" data-vision-run>多模态识别、回答与回填</button><button type="button" data-vision-clear>清除多模态密钥</button></div><p class="tiny">使用上方回填和跳过已有作答设置；不会自动提交。</p>',
+      );
+      vf.querySelector('[name=visionURL]').value = visionCfg.baseURL;
+      vf.querySelector('[name=visionModel]').value = visionCfg.model;
+      vf.querySelector('[name=visionKey]').value = visionKey;
+      vf.querySelector('[name=visionRemember]').checked = visionCfg.rememberKey;
+      vf.querySelectorAll('input,button').forEach((el) => (el.disabled = running));
+      $('.list-head').before(visionBox);
+      vf.onsubmit = (e) => {
+        e.preventDefault();
+        if (saveVisionConfig()) log('多模态配置已保存。');
+      };
+      vf.querySelector('[data-vision-run]').onclick = () => runVisionBatch();
+      vf.querySelector('[data-vision-clear]').onclick = () => clearVisionKey();
+      const ocr = doc.createElement('button');
+      ocr.type = 'button';
+      ocr.dataset.visionOcr = '';
+      ocr.textContent = '仅识别题干和选项';
+      ocr.disabled = running;
+      ocr.onclick = () => runVisionBatch(false);
+      vf.querySelector('.buttons').append(ocr);
+
       $$('[data-action]').forEach((el) => (el.onclick = () => act(el.dataset.action)));
       $$('[data-choice]').forEach(
         (el) =>
@@ -728,6 +967,15 @@
             el.checked ? chosen.add(el.dataset.choice) : chosen.delete(el.dataset.choice)),
       );
       $$('[data-fill]').forEach((el) => (el.onclick = () => fillOne(el.dataset.fill)));
+      $$('article.question').forEach((el, i) => {
+        const b = doc.createElement('button');
+        b.type = 'button';
+        b.textContent = '校对题干与选项';
+        b.dataset.edit = itemId(questions[i]);
+        b.disabled = running;
+        b.onclick = () => editQuestion(b.dataset.edit);
+        el.append(b);
+      });
       $('[data-config]').onsubmit = (e) => {
         e.preventDefault();
         if (saveConfig())
@@ -747,6 +995,156 @@
           }),
       );
     }
+    function saveVisionConfig() {
+      const f = $('[data-vision]');
+      if (!f || !f.reportValidity()) return false;
+      const d = new FormData(f),
+        baseURL = String(d.get('visionURL') ?? '').trim(),
+        model = String(d.get('visionModel') ?? '').trim();
+      try {
+        endpointFor(baseURL);
+      } catch (e) {
+        log(e.message);
+        return false;
+      }
+      if (!model) {
+        log('请填写多模态模型名。');
+        return false;
+      }
+      visionCfg = { baseURL, model, rememberKey: !!d.get('visionRemember') };
+      visionKey = String(d.get('visionKey') ?? '').trim();
+      try {
+        storage.set({
+          ...cfg,
+          vision: { ...visionCfg, ...(visionCfg.rememberKey ? { apiKey: visionKey } : {}) },
+          ...(cfg.rememberKey ? { apiKey: key } : {}),
+        });
+      } catch {
+        log('多模态配置写入失败，本次仍可使用。');
+      }
+      return true;
+    }
+    function clearVisionKey() {
+      visionKey = '';
+      visionCfg.rememberKey = false;
+      try {
+        storage.set({ ...cfg, vision: visionCfg, ...(cfg.rememberKey ? { apiKey: key } : {}) });
+      } catch {}
+      render();
+      log('已清除多模态密钥。');
+    }
+    async function runVisionBatch(solve = true) {
+      if (running || !saveVisionConfig()) return;
+      if (!visionKey) {
+        log('请填写多模态 API Key。');
+        $('[name=visionKey]').focus();
+        return;
+      }
+      const g = new FormData($('[data-config]'));
+      const snapshot = { ...cfg, ...visionCfg, apiKey: visionKey };
+      snapshot.autoFill = !!g.get('autoFill');
+      snapshot.skipAnswered = !!g.get('skipAnswered');
+      snapshot.timeout = validNum(g.get('timeout'), 15, 300, cfg.timeout);
+      snapshot.interval = validNum(g.get('interval'), 0, 60000, cfg.interval);
+      snapshot.maxTokens = validNum(g.get('maxTokens'), 256, 32768, cfg.maxTokens);
+      scan({ quiet: true });
+      const batch = questions.filter((q) => chosen.has(itemId(q)));
+      if (!batch.length) {
+        log('没有选中的题目。');
+        return;
+      }
+      controller = new AbortController();
+      const signal = controller.signal;
+      running = true;
+      render();
+      log('开始多模态处理 ' + batch.length + ' 道题。');
+      for (let i = 0; i < batch.length; i++) {
+        if (signal.aborted) break;
+        const q = batch[i],
+          id = itemId(q);
+        try {
+          if (solve && snapshot.skipAnswered && isAnswered(q)) {
+            results.set(id, { status: 'skipped', message: '已有作答，已跳过。' });
+            render();
+            continue;
+          }
+          if (solve && q.type === 'unknown') throw new Error('无法识别题型。');
+          results.set(id, { status: 'pending' });
+          render();
+          log('第 ' + q.index + ' 题：正在捕获图像。');
+          const image = await captureQuestionImage(q);
+          if (signal.aborted) break;
+          const request = makeVisionRequest(q, image, snapshot, solve);
+          const data = await transport({
+            endpoint: endpointFor(snapshot.baseURL),
+            apiKey: snapshot.apiKey,
+            request,
+            signal,
+            timeout: snapshot.timeout * 1000,
+          });
+          if (signal.aborted) break;
+          const rec = parseVisionResponse(data, q, false);
+          const c = { title: rec.title, options: rec.options, vision: true };
+          if (!solve || !corrections.has(id) || corrections.get(id).vision) {
+            corrections.set(id, c);
+            applyCorrection(q, c);
+          }
+          if (!solve) {
+            results.delete(id);
+            log('第 ' + q.index + ' 题识别完成，请手动校对。');
+            render();
+          } else {
+            const answer = parseVisionResponse(data, q, true).answer;
+            const message = '识别题干：' + rec.title + '；选项：' + rec.options.join(' / ');
+            results.set(id, { status: 'answered', answer, message });
+            if (snapshot.autoFill && answer.confidence !== null && answer.confidence < 0.65) {
+              results.set(id, {
+                status: 'answered',
+                answer,
+                message: message + '；置信度低于 65%，未自动回填。',
+              });
+            } else if (snapshot.autoFill) {
+              const result = await fillAnswer(q, answer, {
+                signal,
+                overwrite: !snapshot.skipAnswered,
+                verifyDelay,
+              });
+              results.set(id, {
+                ...result,
+                answer,
+                message: message + '；' + (result.message ?? ''),
+              });
+            }
+            log('第 ' + q.index + ' 题：' + formatAnswer(answer));
+            render();
+          }
+        } catch (e) {
+          if (signal.aborted) break;
+          const safe = redact(String(e.message ?? e), snapshot.apiKey);
+          results.set(id, { ...results.get(id), status: 'error', message: safe });
+          log('第 ' + q.index + ' 题：' + safe);
+          render();
+          if ([401, 403, 429].includes(e.status) || e.configuration) {
+            log('接口配置、鉴权或限流错误，已停止。');
+            break;
+          }
+        }
+        if (i < batch.length - 1 && !signal.aborted) {
+          try {
+            await abortableWait(snapshot.interval, signal);
+          } catch {
+            break;
+          }
+        }
+      }
+      for (const [id, r] of results)
+        if (r.status === 'pending')
+          results.set(id, { status: 'skipped', message: '请求已停止，未回填。' });
+      running = false;
+      controller = null;
+      render();
+      log(signal.aborted ? '已停止。' : '多模态处理结束，请核对答案和保存状态。');
+    }
     function scan({ quiet = false, onlyIfChanged = false } = {}) {
       const next = scanQuestions(doc);
       if (
@@ -757,6 +1155,10 @@
         return;
       const previous = new Map(questions.map((q) => [itemId(q), chosen.has(itemId(q))]));
       questions = next;
+      for (const q of questions) {
+        const c = corrections.get(itemId(q));
+        if (c) applyCorrection(q, c);
+      }
       chosen = new Set(
         questions
           .filter((q) => (previous.has(itemId(q)) ? previous.get(itemId(q)) : !isAnswered(q)))
@@ -814,7 +1216,10 @@
         key = '';
         cfg.rememberKey = false;
         try {
-          storage.set({ ...cfg });
+          storage.set({
+            ...cfg,
+            vision: { ...visionCfg, ...(visionCfg.rememberKey ? { apiKey: visionKey } : {}) },
+          });
         } catch {}
         render();
         log('已清除内存与脚本存储中的密钥。');
